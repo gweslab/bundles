@@ -1,7 +1,7 @@
 # CERF Bundle Repository Framework
 
 This framework runs a public repository of ROM bundles for the
-[CE Runtime Foundation launcher](https://cerf.cx)
+[CERF launcher](https://cerf.cx)
 ([source](https://github.com/gweslab/cerf)).
 
 The framework packs the files of each device into archives. It writes one

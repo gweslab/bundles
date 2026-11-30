@@ -98,16 +98,20 @@ def download_object(base_url: str, key: str, destination: Path) -> None:
         raise
 
 
-def load_manifest(base_url: str) -> dict:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    download_object(base_url, "manifest.json", MANIFEST_PATH)
+def read_manifest(path: Path) -> dict:
     try:
-        data = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
         raise PullError(f"Downloaded manifest.json is invalid JSON: {exc}") from exc
     if data.get("version") != MANIFEST_VERSION or not isinstance(data.get("bundles"), list):
         raise PullError(f"manifest.json must contain version: {MANIFEST_VERSION} and a bundles list")
     return data
+
+
+def load_manifest(base_url: str) -> dict:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    download_object(base_url, "manifest.json", MANIFEST_PATH)
+    return read_manifest(MANIFEST_PATH)
 
 
 def verify(path: Path, expected_size: int | None, expected_sha256: str | None, label: str) -> None:
@@ -119,14 +123,15 @@ def verify(path: Path, expected_size: int | None, expected_sha256: str | None, l
         raise PullError(f"{label} sha256 mismatch")
 
 
-def safe_extract_zip(zip_path: Path, destination: Path, *, clean: bool) -> None:
+def safe_extract_zip(zip_path: Path, destination: Path, *, clean: bool, keep_existing: bool = False) -> tuple[int, int]:
     if clean and destination.exists():
         shutil.rmtree(destination)
     destination.mkdir(parents=True, exist_ok=True)
     root = destination.resolve()
 
     with zipfile.ZipFile(zip_path) as archive:
-        for member in archive.infolist():
+        members = archive.infolist()
+        for member in members:
             member_path = Path(member.filename)
             if member_path.is_absolute() or ".." in member_path.parts:
                 raise PullError(f"Unsafe zip entry in {zip_path.name}: {member.filename}")
@@ -135,30 +140,34 @@ def safe_extract_zip(zip_path: Path, destination: Path, *, clean: bool) -> None:
                 target.relative_to(root)
             except ValueError:
                 raise PullError(f"Unsafe zip entry in {zip_path.name}: {member.filename}")
-        archive.extractall(destination)
+        files = [m for m in members if not m.is_dir()]
+        if not keep_existing:
+            archive.extractall(destination)
+            return len(files), 0
+        extracted = kept = 0
+        for member in files:
+            if (destination / member.filename).exists():
+                kept += 1
+                continue
+            archive.extract(member, destination)
+            extracted += 1
+        return extracted, kept
 
 
-def apply_bundle(bundle: dict, base_url: str) -> None:
+def bundle_dir_of(bundle: dict) -> Path:
     name = bundle.get("name")
-    if not isinstance(name, str):
-        raise PullError("manifest entry without a name")
-    bundle_dir = ROMS_DIR / name
+    if not isinstance(name, str) or not name or Path(name).name != name:
+        raise PullError(f"manifest entry has an unsafe or missing name {name!r}")
+    return ROMS_DIR / name
 
+
+def archives_of(bundle: dict) -> list[tuple[str, dict, Path, bool]]:
+    bundle_dir = bundle_dir_of(bundle)
+    name = bundle_dir.name
     archive_key = bundle.get("archive_path")
     if not isinstance(archive_key, str) or not archive_key:
         raise PullError(f"bundle {name} has no archive_path")
-    archive_local = DATA_DIR / archive_key
-    print(f"pull {archive_key}", flush=True)
-    download_object(base_url, archive_key, archive_local)
-    verify(archive_local, bundle.get("archive_size"), bundle.get("archive_sha256"), archive_key)
-    safe_extract_zip(archive_local, bundle_dir, clean=False)
-
-    cerf_json = bundle.get("cerf_json")
-    if cerf_json is not None:
-        (bundle_dir / "cerf.json").write_text(
-            json.dumps(cerf_json, indent=2) + "\n", encoding="utf-8"
-        )
-
+    items = [(archive_key, bundle, bundle_dir, False)]
     for category, entries in (bundle.get("additional_packages") or {}).items():
         for package in entries or []:
             package_key = package.get("archive_path") if isinstance(package, dict) else None
@@ -166,19 +175,53 @@ def apply_bundle(bundle: dict, base_url: str) -> None:
                 raise PullError(
                     f"bundle {name} has an additional package in {category!r} without archive_path"
                 )
-            package_local = DATA_DIR / package_key
-            print(f"pull {package_key}", flush=True)
-            download_object(base_url, package_key, package_local)
-            verify(package_local, package.get("archive_size"), package.get("archive_sha256"), package_key)
             directory = package.get("directory")
-            if directory is not None:
-                if not isinstance(directory, str) or not directory or Path(directory).name != directory:
-                    raise PullError(
-                        f"bundle {name} package {package_key} has an unsafe directory {directory!r}"
-                    )
-                safe_extract_zip(package_local, bundle_dir / directory, clean=True)
-            else:
-                safe_extract_zip(package_local, bundle_dir, clean=False)
+            if directory is None:
+                items.append((package_key, package, bundle_dir, False))
+                continue
+            if not isinstance(directory, str) or not directory or Path(directory).name != directory:
+                raise PullError(
+                    f"bundle {name} package {package_key} has an unsafe directory {directory!r}"
+                )
+            items.append((package_key, package, bundle_dir / directory, True))
+    return items
+
+
+def write_cerf_json(bundle: dict, *, overwrite: bool) -> None:
+    bundle_dir = bundle_dir_of(bundle)
+    bundle_dir.mkdir(parents=True, exist_ok=True)
+    path = bundle_dir / "cerf.json"
+    cerf_json = bundle.get("cerf_json")
+    if cerf_json is not None and (overwrite or not path.exists()):
+        path.write_text(json.dumps(cerf_json, indent=2) + "\n", encoding="utf-8")
+
+
+def apply_bundle(bundle: dict, base_url: str) -> None:
+    for key, meta, destination, clean in archives_of(bundle):
+        local = DATA_DIR / key
+        print(f"pull {key}", flush=True)
+        download_object(base_url, key, local)
+        verify(local, meta.get("archive_size"), meta.get("archive_sha256"), key)
+        safe_extract_zip(local, destination, clean=clean)
+    write_cerf_json(bundle, overwrite=True)
+
+
+def hydrate_bundle(bundle: dict, base_url: str, scratch: Path) -> None:
+    extracted = kept = 0
+    for key, meta, destination, _clean in archives_of(bundle):
+        local = scratch / Path(key).name
+        print(f"pull {key}", flush=True)
+        download_object(base_url, key, local)
+        try:
+            verify(local, meta.get("archive_size"), meta.get("archive_sha256"), key)
+            added, existing = safe_extract_zip(local, destination, clean=False, keep_existing=True)
+        finally:
+            local.unlink(missing_ok=True)
+        extracted += added
+        kept += existing
+    write_cerf_json(bundle, overwrite=False)
+    print(f"    {bundle_dir_of(bundle).name}: {extracted} file(s) extracted, {kept} existing file(s) kept",
+          flush=True)
 
 
 def clean_input_tree() -> None:
@@ -190,18 +233,45 @@ def clean_input_tree() -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Pull CERF ROM source data from R2")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--lite", action="store_true",
+                      help="Replace data/ with the manifest and every cerf.json, without ROM files.")
+    mode.add_argument("--blobs", nargs="*", metavar="BUNDLE",
+                      help="Download and extract the ROM files of these bundles (all when none are named). "
+                           "Keeps existing files and cerf.json.")
     return parser.parse_args()
 
 
+def hydrate(base_url: str, names: list[str]) -> None:
+    with tempfile.TemporaryDirectory(dir=DATA_DIR, prefix=".pull-") as scratch_name:
+        scratch = Path(scratch_name)
+        download_object(base_url, "manifest.json", scratch / "manifest.json")
+        by_name = {b.get("name"): b for b in read_manifest(scratch / "manifest.json")["bundles"]}
+        selected = names or sorted(n for n in by_name if isinstance(n, str))
+        unknown = sorted(n for n in selected if n not in by_name)
+        if unknown:
+            raise PullError(f"Not in the published manifest: {', '.join(unknown)}")
+        for name in selected:
+            hydrate_bundle(by_name[name], base_url, scratch)
+    print(f"Fetched the ROM files of {len(selected)} bundle(s).", flush=True)
+
+
 def main() -> int:
-    parse_args()
+    args = parse_args()
     base_url = public_base_url(load_config())
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if args.blobs is not None:
+        hydrate(base_url, args.blobs)
+        return 0
     clean_input_tree()
     manifest = load_manifest(base_url)
     for bundle in sorted(manifest["bundles"], key=lambda b: b.get("name", "")):
-        apply_bundle(bundle, base_url)
-    print(f"Pulled {len(manifest['bundles'])} bundle(s) into data/.", flush=True)
+        if args.lite:
+            write_cerf_json(bundle, overwrite=True)
+        else:
+            apply_bundle(bundle, base_url)
+    kind = "cerf.json files" if args.lite else "bundle(s)"
+    print(f"Pulled {len(manifest['bundles'])} {kind} into data/.", flush=True)
     return 0
 
 

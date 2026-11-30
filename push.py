@@ -9,6 +9,8 @@ import hmac
 import http.client
 import json
 import os
+import shutil
+import stat
 import sys
 import time
 import urllib.error
@@ -18,7 +20,18 @@ import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from pathlib import Path
 
-from make_bundles import MANIFEST_VERSION
+from make_bundles import (
+    BUILD_CACHE_NAME,
+    MANIFEST_VERSION,
+    BundleError,
+    load_build_cache,
+    package_members,
+    package_source,
+    read_cerf_json,
+    rom_file_names,
+    rom_members,
+    source_signature,
+)
 
 
 ROOT = Path(__file__).resolve().parent
@@ -146,12 +159,7 @@ def upload_items_from_manifest(manifest: dict) -> list[tuple[str, Path]]:
         archive_path = bundle.get("archive_path")
         if not isinstance(archive_path, str) or not archive_path:
             raise PushError(f"bundle {bundle.get('name')!r} is missing archive_path")
-        local_archive = DATA_DIR / archive_path
-        if not local_archive.is_file():
-            raise PushError(
-                f"manifest references {archive_path} but the file is missing locally"
-            )
-        items.append((archive_path, local_archive))
+        items.append((archive_path, DATA_DIR / archive_path))
 
         for category, entries in (bundle.get("additional_packages") or {}).items():
             for package in entries or []:
@@ -161,12 +169,7 @@ def upload_items_from_manifest(manifest: dict) -> list[tuple[str, Path]]:
                         f"bundle {bundle.get('name')!r} has an additional package in "
                         f"{category!r} without archive_path"
                     )
-                local_package = DATA_DIR / package_path
-                if not local_package.is_file():
-                    raise PushError(
-                        f"manifest references {package_path} but the file is missing locally"
-                    )
-                items.append((package_path, local_package))
+                items.append((package_path, DATA_DIR / package_path))
 
     if INDEX_PATH.is_file():
         items.append(("index.html", INDEX_PATH))
@@ -421,6 +424,15 @@ def publish(client: R2Client, manifest: dict, dry_run: bool, force: bool) -> Non
             continue
         upload.append((relative_path, path))
 
+    missing = [relative_path for relative_path, path in upload if not path.is_file()]
+    if missing:
+        reason = "--force uploads every archive" if force else "these archives differ from the published ones"
+        shown = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
+        raise PushError(
+            f"{reason}, but they are not local: {shown}. "
+            "Run 'python pull.py --blobs <bundle>' and 'python make_bundles.py' first."
+        )
+
     if dry_run:
         print(f"Would upload {len(upload)} object(s); skip {skipped} unchanged.")
         print(f"Would delete {len(stale)} stale object(s).")
@@ -439,6 +451,112 @@ def publish(client: R2Client, manifest: dict, dry_run: bool, force: bool) -> Non
         f"deleted {len(stale)} stale object(s).",
         flush=True,
     )
+
+
+def strip_targets(rom_dir: Path, bundle: dict) -> list[Path] | None:
+    cerf_json = read_cerf_json(rom_dir)
+    cache = load_build_cache(rom_dir)
+    names = rom_file_names(rom_dir, cerf_json)
+    local_rom = [rom_dir / fname for _, fname in names if (rom_dir / fname).is_file()]
+    archives = [(rom_dir / "rom.zip", lambda: rom_members(rom_dir, names), len(names),
+                 bundle.get("archive_sha256"), local_rom)]
+
+    published = {
+        package.get("archive_path"): package.get("archive_sha256")
+        for entries in (bundle.get("additional_packages") or {}).values()
+        for package in entries or []
+        if isinstance(package, dict)
+    }
+    for entries in ((cerf_json or {}).get("additional_packages") or {}).values():
+        for entry in entries:
+            source = rom_dir / package_source(entry)
+            zip_path = rom_dir / f"{source.name}.zip"
+            local = [source] if source.exists() else []
+            archives.append((zip_path, lambda entry=entry: package_members(rom_dir, entry), 1,
+                             published.get(data_rel(zip_path)), local))
+
+    targets: list[Path] = []
+    for zip_path, members_of, expected, published_sha256, local in archives:
+        if not local:
+            continue
+        if len(local) != expected:
+            return None
+        cached = cache.get(zip_path.name)
+        if (
+            not isinstance(cached, dict)
+            or cached.get("sig") != source_signature(members_of())
+            or cached.get("archive_sha256") != published_sha256
+        ):
+            return None
+        targets.extend(local)
+        if zip_path.exists():
+            targets.append(zip_path)
+    if targets and (rom_dir / BUILD_CACHE_NAME).exists():
+        targets.append(rom_dir / BUILD_CACHE_NAME)
+    return targets
+
+
+def _make_writable(func, path, _exc) -> None:
+    os.chmod(path, stat.S_IWRITE)
+    func(path)
+
+
+def remove_path(path: Path) -> None:
+    if path.is_dir():
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=_make_writable)
+        else:
+            shutil.rmtree(path, onerror=_make_writable)
+        return
+    try:
+        path.unlink()
+    except PermissionError:
+        os.chmod(path, stat.S_IWRITE)
+        path.unlink()
+
+
+def tree_size(path: Path) -> int:
+    if path.is_file():
+        return path.stat().st_size
+    return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+
+
+def strip_local_blobs(manifest: dict, dry_run: bool) -> None:
+    stripped = 0
+    freed = 0
+    kept: list[str] = []
+    failed: list[str] = []
+    for bundle in manifest["bundles"]:
+        name = bundle.get("name")
+        rom_dir = ROMS_DIR / name if isinstance(name, str) else None
+        if rom_dir is None or not rom_dir.is_dir():
+            continue
+        try:
+            targets = strip_targets(rom_dir, bundle)
+        except BundleError:
+            targets = None
+        if targets is None:
+            kept.append(name)
+            continue
+        if not targets:
+            continue
+        try:
+            for target in targets:
+                size = tree_size(target)
+                if not dry_run:
+                    remove_path(target)
+                freed += size
+        except OSError as exc:
+            failed.append(f"{name} ({exc})")
+            continue
+        stripped += 1
+    verb = "Would strip" if dry_run else "Stripped"
+    print(f"{verb} local files of {stripped} bundle(s), {freed / 1024 ** 2:.1f} MB.", flush=True)
+    if kept:
+        print(f"Kept {len(kept)} bundle(s) that changed after their last build or were never built: "
+              f"{', '.join(kept)}", flush=True)
+    if failed:
+        raise PushError(f"Could not strip {len(failed)} bundle(s): {'; '.join(failed)}")
 
 
 def public_url(config: dict[str, str], relative_path: str) -> str:
@@ -496,6 +614,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--check", action="store_true", help="Validate R2 list, signed write/read, public read, and delete.")
     parser.add_argument("--dry-run", action="store_true", help="Read manifest and show upload/delete counts only.")
     parser.add_argument("--force", action="store_true", help="Re-upload every archive, ignoring the published-hash diff.")
+    parser.add_argument("--strip", action="store_true",
+                        help="After publishing, delete local ROM files and archives of bundles unchanged since their build.")
     return parser.parse_args()
 
 
@@ -511,6 +631,8 @@ def main() -> int:
     manifest = load_manifest()
     client = R2Client(config)
     publish(client, manifest, args.dry_run, args.force)
+    if args.strip:
+        strip_local_blobs(manifest, args.dry_run)
     return 0
 
 

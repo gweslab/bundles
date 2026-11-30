@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import sys
 import zipfile
 from datetime import datetime, timezone
@@ -23,6 +24,7 @@ TOKEN_PATH = ROOT / ".r2_token"
 MANIFEST_VERSION = 2
 ROM_ZIP_BLOCKS = ("rom", "storage")
 ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
+ZIP_CHUNK = 4 * 1024 * 1024
 BUILD_CACHE_NAME = ".build_cache.json"
 
 
@@ -82,7 +84,7 @@ def iter_bundle_dirs(selected: set[str] | None) -> Iterable[Path]:
         yield rom_dir
 
 
-def rom_files_from_cerf(rom_dir: Path, cerf_json: dict | None) -> list[Path]:
+def rom_file_names(rom_dir: Path, cerf_json: dict | None) -> list[tuple[str, str]]:
     if not cerf_json:
         raise BundleError(f"{rom_dir.name}: cerf.json is required to select ROM files")
     rom = cerf_json.get("rom")
@@ -111,16 +113,68 @@ def rom_files_from_cerf(rom_dir: Path, cerf_json: dict | None) -> list[Path]:
                 )
 
     seen: set[str] = set()
-    paths: list[Path] = []
+    unique: list[tuple[str, str]] = []
     for label, fname in names:
-        if fname in seen:
-            continue
-        seen.add(fname)
-        path = rom_dir / fname
-        if not path.is_file():
-            raise BundleError(f"{rom_dir.name}: {label} references missing file {fname!r}")
-        paths.append(path)
-    return paths
+        if fname not in seen:
+            seen.add(fname)
+            unique.append((label, fname))
+    return unique
+
+
+def published_rom_names(cerf_json: object) -> set[str] | None:
+    try:
+        return {fname for _, fname in rom_file_names(Path("."), cerf_json if isinstance(cerf_json, dict) else None)}
+    except BundleError:
+        return None
+
+
+def rom_members(rom_dir: Path, names: list[tuple[str, str]]) -> list[tuple[str, Path]]:
+    return sorted((Path(fname).name, rom_dir / fname) for _, fname in names)
+
+
+def package_members(rom_dir: Path, entry: dict) -> list[tuple[str, Path]]:
+    source = package_source(entry)
+    if entry.get("file") is not None:
+        return [(source, rom_dir / source)]
+    directory = rom_dir / source
+    files = sorted(p for p in directory.rglob("*") if p.is_file())
+    return [(p.relative_to(directory).as_posix(), p) for p in files]
+
+
+def package_is_local(rom_dir: Path, entry: dict) -> bool:
+    path = rom_dir / package_source(entry)
+    if entry.get("file") is not None:
+        if path.is_dir():
+            raise BundleError(f"{rom_dir.name}: package file {path.name!r} is a directory")
+        return path.is_file()
+    if path.is_file():
+        raise BundleError(f"{rom_dir.name}: package directory {path.name!r} is a file")
+    return path.is_dir()
+
+
+def carried_archive(old: object, archive_path: str) -> dict | None:
+    if not isinstance(old, dict) or old.get("archive_path") != archive_path:
+        return None
+    sha256, size, unpacked = old.get("archive_sha256"), old.get("archive_size"), old.get("unpacked_size")
+    if not isinstance(sha256, str) or not isinstance(size, int) or not isinstance(unpacked, int):
+        return None
+    return {
+        "archive_path": archive_path,
+        "archive_sha256": sha256,
+        "archive_size": size,
+        "unpacked_size": unpacked,
+        "reused": True,
+        "carried": True,
+    }
+
+
+def published_package(old_entry: dict, entry: dict) -> dict | None:
+    kind = "file" if entry.get("file") is not None else "directory"
+    for entries in (old_entry.get("additional_packages") or {}).values():
+        for old in entries if isinstance(entries, list) else []:
+            if isinstance(old, dict) and old.get(kind) == entry.get(kind):
+                return old
+    return None
 
 
 def write_zip(zip_path: Path, members: list[tuple[str, Path]]) -> None:
@@ -132,8 +186,9 @@ def write_zip(zip_path: Path, members: list[tuple[str, Path]]) -> None:
             info = zipfile.ZipInfo(archive_name, ZIP_TIMESTAMP)
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
-            with file_path.open("rb") as handle:
-                archive.writestr(info, handle.read())
+            info.file_size = file_path.stat().st_size
+            with file_path.open("rb") as handle, archive.open(info, "w") as dest:
+                shutil.copyfileobj(handle, dest, ZIP_CHUNK)
 
 
 def unpacked_size(members: list[tuple[str, Path]]) -> int:
@@ -158,9 +213,11 @@ def load_build_cache(rom_dir: Path) -> dict:
 
 
 def save_build_cache(rom_dir: Path, cache: dict) -> None:
-    (rom_dir / BUILD_CACHE_NAME).write_text(
-        json.dumps(cache, indent=2) + "\n", encoding="utf-8"
-    )
+    path = rom_dir / BUILD_CACHE_NAME
+    if not cache:
+        path.unlink(missing_ok=True)
+        return
+    path.write_text(json.dumps(cache, indent=2) + "\n", encoding="utf-8")
 
 
 def build_archive(
@@ -201,10 +258,22 @@ def build_archive(
 
 
 def pack_rom_archive(
-    rom_binaries: list[Path], rom_archive_path: Path, cache: dict, force: bool
+    rom_dir: Path, names: list[tuple[str, str]], old_entry: dict, cache: dict, force: bool
 ) -> dict:
-    members: list[tuple[str, Path]] = sorted((b.name, b) for b in rom_binaries)
-    return build_archive(rom_archive_path, members, cache, force)
+    rom_archive_path = rom_dir / "rom.zip"
+    present = [fname for _, fname in names if (rom_dir / fname).is_file()]
+    if len(present) == len(names):
+        return build_archive(rom_archive_path, rom_members(rom_dir, names), cache, force)
+    hint = f"Run 'python pull.py --blobs {rom_dir.name}' and add your changed files."
+    if present:
+        missing = sorted({fname for _, fname in names} - set(present))
+        raise BundleError(f"{rom_dir.name}: rom.zip needs all its files locally, missing {missing}. {hint}")
+    carried = None
+    if published_rom_names(old_entry.get("cerf_json")) == {fname for _, fname in names}:
+        carried = carried_archive(old_entry, data_rel(rom_archive_path))
+    if carried is None:
+        raise BundleError(f"{rom_dir.name}: rom.zip files are not local and differ from the published rom.zip. {hint}")
+    return carried
 
 
 def read_cerf_json(rom_dir: Path) -> dict | None:
@@ -253,17 +322,6 @@ def validate_additional_packages(rom_dir: Path, packages: dict | None) -> None:
                 raise BundleError(
                     f"{label}.{category} {kind} {source!r} collides with the rom.zip archive"
                 )
-            path = rom_dir / source
-            if kind == "file" and not path.is_file():
-                raise BundleError(
-                    f"{label}.{category} references file {source!r} but "
-                    f"{data_rel(path)} does not exist"
-                )
-            if kind == "directory" and not path.is_dir():
-                raise BundleError(
-                    f"{label}.{category} references directory {source!r} but "
-                    f"{data_rel(path)} is not a directory"
-                )
 
 
 def additional_package_files(packages: dict | None) -> set[str]:
@@ -276,25 +334,27 @@ def additional_package_files(packages: dict | None) -> set[str]:
 
 
 def pack_additional_packages(
-    rom_dir: Path, packages: dict | None, cache: dict, force: bool
-) -> tuple[dict | None, int, int]:
+    rom_dir: Path, packages: dict | None, old_entry: dict, cache: dict, force: bool
+) -> tuple[dict | None, dict[str, int]]:
+    counts = {"reused": 0, "rebuilt": 0, "carried": 0}
     if not packages:
-        return None, 0, 0
+        return None, counts
     result: dict[str, list[dict]] = {}
-    reused = built = 0
     for category, entries in packages.items():
         enriched: list[dict] = []
         for entry in entries:
             source = package_source(entry)
-            if entry.get("file") is not None:
-                members = [(source, rom_dir / source)]
-            else:
-                directory = rom_dir / source
-                files = sorted(p for p in directory.rglob("*") if p.is_file())
-                members = [(p.relative_to(directory).as_posix(), p) for p in files]
             archive_path = rom_dir / f"{source}.zip"
-            meta = build_archive(archive_path, members, cache, force)
-            reused, built = (reused + 1, built) if meta["reused"] else (reused, built + 1)
+            if package_is_local(rom_dir, entry):
+                meta = build_archive(archive_path, package_members(rom_dir, entry), cache, force)
+            else:
+                meta = carried_archive(published_package(old_entry, entry), data_rel(archive_path))
+                if meta is None:
+                    raise BundleError(
+                        f"{rom_dir.name}: package {source!r} is not local and was never published. "
+                        f"Add it, or run 'python pull.py --blobs {rom_dir.name}'."
+                    )
+            counts["carried" if meta.get("carried") else "reused" if meta["reused"] else "rebuilt"] += 1
             enriched.append({
                 **entry,
                 "archive_path": meta["archive_path"],
@@ -303,7 +363,7 @@ def pack_additional_packages(
                 "unpacked_size": meta["unpacked_size"],
             })
         result[category] = enriched
-    return result, reused, built
+    return result, counts
 
 
 def prune_stale_package_archives(rom_dir: Path, old_entry: dict, packages_meta: dict | None) -> None:
@@ -345,25 +405,27 @@ def build_bundle(
 
     rom_archive_path = rom_dir / "rom.zip"
     cache = load_build_cache(rom_dir)
+    old_entry = previous.get(name, {})
 
     cerf_json = read_cerf_json(rom_dir)
     packages = cerf_json.get("additional_packages") if cerf_json else None
     validate_additional_packages(rom_dir, packages)
     package_files = additional_package_files(packages)
-    rom_binaries = rom_files_from_cerf(rom_dir, cerf_json)
-    overlap = {b.name for b in rom_binaries} & package_files
+    rom_names = rom_file_names(rom_dir, cerf_json)
+    overlap = {Path(fname).name for _, fname in rom_names} & package_files
     if overlap:
         raise BundleError(
             f"{name}: file(s) {sorted(overlap)} appear in both rom.zip and additional_packages"
         )
-    archive_meta = pack_rom_archive(rom_binaries, rom_archive_path, cache, force)
-    packages_meta, pkg_reused, pkg_built = pack_additional_packages(
-        rom_dir, packages, cache, force
+    archive_meta = pack_rom_archive(rom_dir, rom_names, old_entry, cache, force)
+    packages_meta, pkg_counts = pack_additional_packages(
+        rom_dir, packages, old_entry, cache, force
     )
 
-    log.write(f"    rom.zip {'reused' if archive_meta['reused'] else 'rebuilt'}\n")
-    if pkg_reused or pkg_built:
-        log.write(f"    packages: {pkg_reused} reused, {pkg_built} rebuilt\n")
+    rom_state = "carried" if archive_meta.get("carried") else "reused" if archive_meta["reused"] else "rebuilt"
+    log.write(f"    rom.zip {rom_state}\n")
+    if any(pkg_counts.values()):
+        log.write("    packages: " + ", ".join(f"{n} {state}" for state, n in pkg_counts.items() if n) + "\n")
 
     valid_keys = {rom_archive_path.name}
     for entries in (packages_meta or {}).values():
@@ -376,7 +438,6 @@ def build_bundle(
     archive_size = archive_meta["archive_size"]
     archive_unpacked_size = archive_meta["unpacked_size"]
 
-    old_entry = previous.get(name, {})
     prune_stale_package_archives(rom_dir, old_entry, packages_meta)
     updated_at = old_entry.get("updated_at")
     if (

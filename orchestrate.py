@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import subprocess
 import sys
 from pathlib import Path
@@ -17,9 +18,14 @@ STEPS = (
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Build and publish CERF bundles")
+    parser.add_argument("--strip", action="store_true",
+                        help="Pass --strip to push.py: delete local ROM files after publishing.")
+    args = parser.parse_args()
     for label, script in STEPS:
         print(f"\n==== {label} ({script}) ====", flush=True)
-        result = subprocess.run([sys.executable, str(ROOT / script)], cwd=ROOT)
+        extra = ["--strip"] if args.strip and script == "push.py" else []
+        result = subprocess.run([sys.executable, str(ROOT / script), *extra], cwd=ROOT)
         if result.returncode != 0:
             print(
                 f"\nERROR: {script} exited with code {result.returncode}; "

@@ -128,8 +128,9 @@ the size and the SHA-256 hash of each archive with the manifest. Then it
 extracts the archives into `data/roms/<bundle>/` and writes the `cerf.json` of
 each bundle. The result is a full local copy that the build can use.
 
-> **CAUTION:** Publish all local changes before you run `pull.py`. The command
-> deletes `data/roms/` and `data/manifest.json` before it downloads.
+> **CAUTION:** Publish all local changes before you run `pull.py`. Unless you
+> use `--blobs`, the command deletes `data/roms/` and `data/manifest.json`
+> before it downloads.
 
 ### 2b. Start a new repository
 
@@ -154,6 +155,29 @@ lowercase name that is safe in a URL, for example `jornada720` or `zune_pavo`.
 
 Put all files of the device directly in its folder. Then write `cerf.json`.
 This file tells the framework which files to publish.
+
+### 2c. Work without local ROM files
+
+You can keep only the `cerf.json` files on your computer. Download the ROM
+files of a bundle only when you change them.
+
+1. Make a local copy without ROM files:
+
+   ```sh
+   python pull.py --lite
+   ```
+
+2. Change any `cerf.json`. A change to `cerf.json` alone needs no ROM files.
+3. Before you change the files of a bundle, download them:
+
+   ```sh
+   python pull.py --blobs jornada720
+   ```
+4. Build, publish, and delete the local ROM files again:
+
+   ```sh
+   python orchestrate.py --strip
+   ```
 
 ---
 
@@ -296,7 +320,7 @@ that package.
 |---|---|
 | `<bundle> [<bundle> …]` | Build only these bundles. The other bundles keep their current manifest entries. |
 | `--workers N` | The number of parallel build workers. The default is the smaller of the CPU count and the bundle count. Use `1` for one bundle at a time. |
-| `--force` | Make all archives again and ignore `.build_cache.json`. |
+| `--force` | Make all archives again and ignore `.build_cache.json`. An archive whose files are not local does not change. |
 
 ### The web page (optional)
 
@@ -346,7 +370,8 @@ the published `index.html`. `push.py` does not change objects outside `roms/`,
 | Flag | Result |
 |---|---|
 | `--dry-run` | Show the number of uploads and deletions. Change nothing. |
-| `--force` | Upload all archives again and ignore the hashes. |
+| `--force` | Upload all archives again and ignore the hashes. All archives must be local. |
+| `--strip` | After the publish, delete the local ROM files and archives of each bundle that did not change after its build. `cerf.json` stays. |
 | `--check` | Test the configuration and the public read access. Refer to step 1.4. |
 
 > **CAUTION:** Keep each archive smaller than 5 GiB. `push.py` uploads each
@@ -361,7 +386,8 @@ python orchestrate.py
 ```
 
 This command builds the bundles and the web page, and then publishes them. It
-stops at the first failure.
+stops at the first failure. With `--strip`, it also deletes the local ROM files
+after the publish.
 
 ---
 

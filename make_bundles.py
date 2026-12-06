@@ -89,10 +89,10 @@ def rom_file_names(rom_dir: Path, cerf_json: dict | None) -> list[tuple[str, str
         raise BundleError(f"{rom_dir.name}: cerf.json is required to select ROM files")
     rom = cerf_json.get("rom")
     storage = cerf_json.get("storage")
-    has_primary = isinstance(rom, dict) and bool(rom.get("primary"))
+    has_rom = isinstance(rom, dict) and any(rom.values())
     has_storage = isinstance(storage, dict) and any(storage.values())
-    if not has_primary and not has_storage:
-        raise BundleError(f"{rom_dir.name}: cerf.json names neither rom.primary nor a storage file")
+    if not has_rom and not has_storage:
+        raise BundleError(f"{rom_dir.name}: cerf.json names no rom or storage file")
 
     names: list[tuple[str, str]] = []
     for block_name in ROM_ZIP_BLOCKS:

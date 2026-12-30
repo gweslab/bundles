@@ -32,6 +32,7 @@ from make_bundles import (
     rom_members,
     source_signature,
 )
+from make_software import SOFTWARE_DIR, software_archive, software_members
 
 
 ROOT = Path(__file__).resolve().parent
@@ -40,7 +41,7 @@ ROMS_DIR = DATA_DIR / "roms"
 MANIFEST_PATH = DATA_DIR / "manifest.json"
 INDEX_PATH = DATA_DIR / "index.html"
 TOKEN_PATH = ROOT / ".r2_token"
-UPLOAD_PREFIXES = ("roms/",)
+UPLOAD_PREFIXES = ("roms/", "software/")
 UPLOAD_FILES = ("manifest.json", "index.html")
 PUBLIC_USER_AGENT = "CERF-Bundles/1.0"
 REQUEST_TIMEOUT = 60
@@ -150,6 +151,10 @@ def archive_hashes(manifest: dict) -> dict[str, str]:
                 path, digest = package.get("archive_path"), package.get("archive_sha256")
                 if isinstance(path, str) and isinstance(digest, str):
                     result[path] = digest
+    for software in manifest.get("software") or []:
+        path, digest = software.get("archive_path"), software.get("archive_sha256")
+        if isinstance(path, str) and isinstance(digest, str):
+            result[path] = digest
     return result
 
 
@@ -170,6 +175,12 @@ def upload_items_from_manifest(manifest: dict) -> list[tuple[str, Path]]:
                         f"{category!r} without archive_path"
                     )
                 items.append((package_path, DATA_DIR / package_path))
+
+    for software in manifest.get("software") or []:
+        archive_path = software.get("archive_path")
+        if not isinstance(archive_path, str) or not archive_path:
+            raise PushError(f"software {software.get('name')!r} is missing archive_path")
+        items.append((archive_path, DATA_DIR / archive_path))
 
     if INDEX_PATH.is_file():
         items.append(("index.html", INDEX_PATH))
@@ -430,7 +441,7 @@ def publish(client: R2Client, manifest: dict, dry_run: bool, force: bool) -> Non
         shown = ", ".join(missing[:5]) + (f" and {len(missing) - 5} more" if len(missing) > 5 else "")
         raise PushError(
             f"{reason}, but they are not local: {shown}. "
-            "Run 'python pull.py --blobs <bundle>' and 'python make_bundles.py' first."
+            "Run 'python pull.py --blobs <name>', 'python make_bundles.py' and 'python make_software.py' first."
         )
 
     if dry_run:
@@ -496,6 +507,37 @@ def strip_targets(rom_dir: Path, bundle: dict) -> list[Path] | None:
     return targets
 
 
+def software_strip_targets(folder: Path, software: dict) -> list[Path] | None:
+    members = software_members(folder)
+    if not members:
+        return []
+    archive = software_archive(folder)
+    cached = load_build_cache(folder).get(archive.name)
+    if (
+        not isinstance(cached, dict)
+        or cached.get("sig") != source_signature(members)
+        or cached.get("archive_sha256") != software.get("archive_sha256")
+    ):
+        return None
+    targets = sorted({folder / Path(name).parts[0] for name, _ in members})
+    return targets + [path for path in (archive, folder / BUILD_CACHE_NAME) if path.exists()]
+
+
+def strip_plan(manifest: dict) -> Iterator[tuple[str, list[Path] | None]]:
+    for entries, root, targets_of in (
+        (manifest["bundles"], ROMS_DIR, strip_targets),
+        (manifest.get("software") or [], SOFTWARE_DIR, software_strip_targets),
+    ):
+        for entry in entries:
+            name = entry.get("name")
+            if not isinstance(name, str) or not (root / name).is_dir():
+                continue
+            try:
+                yield name, targets_of(root / name, entry)
+            except BundleError:
+                yield name, None
+
+
 def _make_writable(func, path, _exc) -> None:
     os.chmod(path, stat.S_IWRITE)
     func(path)
@@ -526,15 +568,7 @@ def strip_local_blobs(manifest: dict, dry_run: bool) -> None:
     freed = 0
     kept: list[str] = []
     failed: list[str] = []
-    for bundle in manifest["bundles"]:
-        name = bundle.get("name")
-        rom_dir = ROMS_DIR / name if isinstance(name, str) else None
-        if rom_dir is None or not rom_dir.is_dir():
-            continue
-        try:
-            targets = strip_targets(rom_dir, bundle)
-        except BundleError:
-            targets = None
+    for name, targets in strip_plan(manifest):
         if targets is None:
             kept.append(name)
             continue
@@ -551,12 +585,12 @@ def strip_local_blobs(manifest: dict, dry_run: bool) -> None:
             continue
         stripped += 1
     verb = "Would strip" if dry_run else "Stripped"
-    print(f"{verb} local files of {stripped} bundle(s), {freed / 1024 ** 2:.1f} MB.", flush=True)
+    print(f"{verb} local files of {stripped} item(s), {freed / 1024 ** 2:.1f} MB.", flush=True)
     if kept:
-        print(f"Kept {len(kept)} bundle(s) that changed after their last build or were never built: "
+        print(f"Kept {len(kept)} item(s) that changed after their last build or were never built: "
               f"{', '.join(kept)}", flush=True)
     if failed:
-        raise PushError(f"Could not strip {len(failed)} bundle(s): {'; '.join(failed)}")
+        raise PushError(f"Could not strip {len(failed)} item(s): {'; '.join(failed)}")
 
 
 def public_url(config: dict[str, str], relative_path: str) -> str:
@@ -615,7 +649,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="Read manifest and show upload/delete counts only.")
     parser.add_argument("--force", action="store_true", help="Re-upload every archive, ignoring the published-hash diff.")
     parser.add_argument("--strip", action="store_true",
-                        help="After publishing, delete local ROM files and archives of bundles unchanged since their build.")
+                        help="After publishing, delete local files and archives of ROMs and software unchanged since their build.")
     return parser.parse_args()
 
 

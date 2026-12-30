@@ -22,6 +22,7 @@ CARDS_PLACEHOLDER = "%ROM_CARDS%"
 RUNNING_LEVELS = ("bootable_full", "bootable_partial")
 LAST_TIER_PREFIX = "device emulator"
 SEP = " · "
+SHOWN_HARDWARE = 3
 SUPPORT_CLAUSES = {
     "bootable_full": (("ROM is bootable", "good"), ("Full hardware coverage", "good")),
     "bootable_partial": (("ROM is bootable", "good"), ("Only shared hardware support", "caution")),
@@ -114,6 +115,29 @@ def read_template(path: Path) -> str:
     return template
 
 
+def source_html(source: dict) -> str:
+    name = _str(source.get("name"))
+    website = _str(source.get("website"))
+    if not name:
+        return ""
+    e = html.escape
+    if re.fullmatch(r"https?://[^\s()<>\"']+", website):
+        name_html = f'<a href="{e(website)}" rel="noopener">{e(name)}</a>'
+    else:
+        name_html = e(name)
+    caption = "Contributed by:" if source.get("is_community_member") is True else "Source:"
+    return f'<div class="source">{caption} {name_html}</div>'
+
+
+def downloads_html(downloads: list[tuple[str, str, str]]) -> str:
+    e = html.escape
+    links = "".join(
+        f'<a class="download" href="{e(url)}">{e(label)}' + (f"<span>{e(size)}</span>" if size else "") + "</a>"
+        for label, url, size in downloads
+    )
+    return f'<div class="downloads">{links}</div>'
+
+
 class BoardDb:
     def __init__(self, db: dict):
         def by_id(table: str) -> dict[str, dict]:
@@ -125,6 +149,7 @@ class BoardDb:
         self.soc_families = by_id("soc_families")
         self.socs = by_id("socs")
         self.families = by_id("board_families")
+        self.parts = by_id("parts")
         self.boards: dict[str, dict] = {}
         for board_id, board in by_id("boards").items():
             family = self.families.get(board.get("board_family_id", ""), {})
@@ -163,9 +188,7 @@ class Rom:
         self.os_year = _int(os_block.get("year"))
         notes = os_block.get("notes")
         self.os_notes = [n.strip() for n in notes if isinstance(n, str) and n.strip()] if isinstance(notes, list) else []
-        self.source_name = _str(source.get("name"))
-        self.source_website = _str(source.get("website"))
-        self.source_is_community_member = source.get("is_community_member") is True
+        self.source = source
 
         self.board = db.boards.get(self.board_id)
         board = self.board or {}
@@ -227,17 +250,6 @@ class Rom:
             parts.append(self.size)
         return SEP.join(parts)
 
-    def source_html(self) -> str:
-        if not self.source_name:
-            return ""
-        e = html.escape
-        if re.fullmatch(r"https?://[^\s()<>\"']+", self.source_website):
-            name = f'<a href="{e(self.source_website)}" rel="noopener">{e(self.source_name)}</a>'
-        else:
-            name = e(self.source_name)
-        caption = "Contributed by:" if self.source_is_community_member else "Source:"
-        return f'<div class="source">{caption} {name}</div>'
-
     def card_html(self, collide: bool) -> str:
         e = html.escape
         clauses = SUPPORT_CLAUSES.get(self.level, MISSING_BOARD) if self.board else MISSING_BOARD
@@ -247,20 +259,15 @@ class Rom:
         year = f'<span class="year">{self.device_year}</span>' if self.device_year else ""
         detail = self.detail(collide)
         detail_html = f'<div class="detail">{e(detail)}</div>' if detail else ""
-        downloads = "".join(
-            f'<a class="download" href="{e(url)}">{e(label)}' + (f"<span>{e(size)}</span>" if size else "") + "</a>"
-            for label, url, size in self.downloads
-        )
         return (
-            f'<article class="card" data-support="{"supported" if self.supported() else "unsupported"}" '
+            f'<article class="card" data-kind="rom" data-support="{"supported" if self.supported() else "unsupported"}" '
             f'data-bundle="{e(self.bundle_name)}" data-search="{e(self.haystack)}" '
             f'style="--tint: {chip_color(self.family or self.display)}">'
             f'<div class="head"><div class="title"><span class="name">{e(self.display)}</span>{family}</div>{year}</div>'
             f'<div class="rom">{e(self.heading(collide))}</div>'
             f"{detail_html}"
             f'<div class="support">{support}</div>'
-            f"{self.source_html()}"
-            f'<div class="downloads">{downloads}</div>'
+            f"{source_html(self.source)}{downloads_html(self.downloads)}"
             "</article>\n"
         )
 
@@ -279,6 +286,52 @@ class Rom:
         )
 
 
+class Software:
+    def __init__(self, entry: dict, db: BoardDb, base_url: str):
+        info = _dict(entry.get("software_json"))
+        notes = info.get("notes")
+        files = info.get("files")
+        self.id = _str(entry.get("name"))
+        self.name = _str(info.get("name")) or self.id
+        self.description = _str(info.get("description"))
+        self.notes = [n.strip() for n in notes if isinstance(n, str) and n.strip()] if isinstance(notes, list) else []
+        self.source = _dict(info.get("source"))
+        self.hardware: list[str] = []
+        self.unknown_ids: list[str] = []
+        for file in files if isinstance(files, list) else []:
+            for key, table in (("part_ids", db.parts), ("board_family_ids", db.families), ("board_ids", db.boards)):
+                for hardware_id in _dict(file).get(key) or []:
+                    name = _str(_dict(table.get(hardware_id)).get("name"))
+                    if hardware_id not in table:
+                        self.unknown_ids.append(hardware_id)
+                    elif name and name not in self.hardware:
+                        self.hardware.append(name)
+        self.downloads = [("Download", base_url + _str(entry.get("archive_path")), format_size(entry.get("archive_size")))]
+        self.haystack = sort_text(" ".join([self.id, self.name, self.description, *self.notes, *self.hardware,
+                                            _str(self.source.get("name"))]))
+
+    def hardware_text(self) -> str:
+        hidden = len(self.hardware) - SHOWN_HARDWARE
+        names = self.hardware if hidden <= 1 else [*self.hardware[:SHOWN_HARDWARE], f"{hidden} more"]
+        return "For " + ", ".join(names) if names else ""
+
+    def card_html(self) -> str:
+        e = html.escape
+        details = "".join(f'<div class="detail">{e(text)}</div>'
+                          for text in (self.description, *self.notes, self.hardware_text()) if text)
+        return (
+            f'<article class="card" data-kind="software" data-bundle="{e(self.id)}" data-search="{e(self.haystack)}" '
+            f'style="--tint: {chip_color(self.name)}">'
+            f'<div class="head"><div class="title"><span class="name">{e(self.name)}</span></div></div>'
+            f"{details}{source_html(self.source)}{downloads_html(self.downloads)}"
+            "</article>\n"
+        )
+
+
+def dict_entries(value: Any) -> list[dict]:
+    return [entry for entry in value if isinstance(entry, dict)] if isinstance(value, list) else []
+
+
 def main() -> int:
     config = load_config()
     repository_url = _str(config.get("REPOSITORY_URL"))
@@ -292,18 +345,25 @@ def main() -> int:
     template = read_template(source)
     manifest = read_json(MANIFEST_PATH, "Run 'python make_bundles.py' first.")
     db = BoardDb(read_json(DB_PATH, "Run 'python gen_db.py' first."))
-    bundles = manifest.get("bundles")
-    roms = sorted((Rom(b, db, base_url + "/") for b in bundles if isinstance(b, dict)) if isinstance(bundles, list) else [],
-                  key=Rom.sort_key)
+    bundles = dict_entries(manifest.get("bundles"))
+    software_entries = dict_entries(manifest.get("software"))
+    roms = sorted((Rom(b, db, base_url + "/") for b in bundles), key=Rom.sort_key)
+    software = sorted((Software(s, db, base_url + "/") for s in software_entries), key=lambda s: sort_text(s.name))
+    for item in software:
+        if item.unknown_ids:
+            print(f"WARNING: {item.id} names hardware that is not in the CERF database: {', '.join(item.unknown_ids)}",
+                  flush=True)
 
     title_counts: dict[tuple[str, str], int] = {}
     for rom in roms:
         key = (rom.group, rom.os_title())
         title_counts[key] = title_counts.get(key, 0) + 1
-    dates = [_str(b.get("updated_at"))[:10] for b in bundles if isinstance(b, dict)] if isinstance(bundles, list) else []
+    dates = [_str(entry.get("updated_at"))[:10] for entry in bundles + software_entries]
     values = {
         "%REPOSITORY_URL%": html.escape(repository_url),
         "%ROM_COUNT%": str(len(roms)),
+        "%SOFTWARE_COUNT%": str(len(software)),
+        "%SOFTWARE_CARDS%": "".join(item.card_html() for item in software),
         "%UPDATED%": html.escape(max((d for d in dates if d), default="")),
         "%ABUSE_EMAIL%": html.escape(_str(manifest.get("abuse_email"))),
         CARDS_PLACEHOLDER: "".join(rom.card_html(title_counts[(rom.group, rom.os_title())] > 1) for rom in roms),
@@ -311,7 +371,10 @@ def main() -> int:
     page = re.sub("|".join(re.escape(k) for k in values), lambda m: values[m.group(0)], template)
     INDEX_PATH.write_text(page, encoding="utf-8")
     supported = sum(rom.supported() for rom in roms)
-    print(f"Wrote {rel(INDEX_PATH)} from {rel(source)}: {len(roms)} ROMs, {supported} supported.", flush=True)
+    if software and "%SOFTWARE_CARDS%" not in template:
+        print(f"WARNING: {rel(source)} has no %SOFTWARE_CARDS% placeholder, so the page shows no software.", flush=True)
+    print(f"Wrote {rel(INDEX_PATH)} from {rel(source)}: {len(roms)} ROMs, {supported} supported, "
+          f"{len(software)} software items.", flush=True)
     return 0
 
 

@@ -480,12 +480,14 @@ def abuse_email() -> str:
     return value.strip()
 
 
-def write_manifest(entries: list[dict]) -> None:
+def write_manifest(entries: list[dict], software: list[dict]) -> None:
     manifest: dict = {"version": MANIFEST_VERSION}
     email = abuse_email()
     if email:
         manifest["abuse_email"] = email
     manifest["bundles"] = sorted(entries, key=lambda entry: entry["name"])
+    if software:
+        manifest["software"] = sorted(software, key=lambda entry: entry["name"])
     MANIFEST_PATH.write_text(
         json.dumps(manifest, indent=2, sort_keys=False) + "\n",
         encoding="utf-8",
@@ -559,7 +561,7 @@ def main() -> int:
                     old_entry = {**old_entry, "updated_at": now}
                 entries.append(old_entry)
 
-    write_manifest(entries)
+    write_manifest(entries, manifest.get("software") or [])
     print(f"Updated {data_rel(MANIFEST_PATH)} with {len(entries)} bundle(s).", flush=True)
     return 0
 

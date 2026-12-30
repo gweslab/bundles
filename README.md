@@ -1,11 +1,15 @@
 # CERF Bundle Repository Framework
 
-This framework runs a public repository of ROM bundles for the
-[CERF launcher](https://cerf.cx)
+This framework runs a public repository of ROM bundles, firmware and software
+for the [CERF launcher](https://cerf.cx)
 ([source](https://github.com/gweslab/cerf)).
 
-The framework packs the files of each device into archives. It writes one
-`manifest.json` that lists all bundles and the size and SHA-256 hash of each
+A **ROM bundle** makes a new device. A **software item** makes no device. It is
+a BIOS image, a driver CD or any other files that a person can use in every
+device.
+
+The framework packs the files of each bundle and each item into archives. It
+writes one `manifest.json` that lists them with the size and SHA-256 hash of each
 archive. Then it uploads the archives and the manifest to a Cloudflare R2
 bucket.
 
@@ -16,8 +20,8 @@ API. Downloads use the public URL of the bucket: a custom domain or an
 | Location | Contents |
 |---|---|
 | **This git repository** | The scripts and this README. |
-| **`data/` (git-ignored)** | The local copy of the dataset: ROM files, one `cerf.json` for each device, and the archives that the build makes. |
-| **R2 bucket** | The published dataset: `manifest.json` and one folder of archives for each bundle. |
+| **`data/` (git-ignored)** | The local copy of the dataset: ROM files, one `cerf.json` for each device, one `software.json` for each software item, and the archives that the build makes. |
+| **R2 bucket** | The published dataset: `manifest.json`, one folder of archives for each bundle, and one archive for each software item. |
 
 Git never contains the dataset. `data/` is the local copy, and the R2 bucket
 is the remote copy.
@@ -125,12 +129,13 @@ python pull.py
 
 This command downloads all archives in the published manifest. It compares
 the size and the SHA-256 hash of each archive with the manifest. Then it
-extracts the archives into `data/roms/<bundle>/` and writes the `cerf.json` of
-each bundle. The result is a full local copy that the build can use.
+extracts the archives into `data/roms/<bundle>/` and `data/software/<item>/`.
+It writes the `cerf.json` of each bundle and the `software.json` of each item.
+The result is a full local copy that the build can use.
 
 > **CAUTION:** Publish all local changes before you run `pull.py`. Unless you
-> use `--blobs`, the command deletes `data/roms/` and `data/manifest.json`
-> before it downloads.
+> use `--blobs`, the command deletes `data/roms/`, `data/software/` and
+> `data/manifest.json` before it downloads.
 
 ### 2b. Start a new repository
 
@@ -167,8 +172,9 @@ files of a bundle only when you change them.
    python pull.py --lite
    ```
 
-2. Change any `cerf.json`. A change to `cerf.json` alone needs no ROM files.
-3. Before you change the files of a bundle, download them:
+2. Change any `cerf.json` or `software.json`. Such a change needs no other local
+   files.
+3. Before you change the files of a bundle or a software item, download them:
 
    ```sh
    python pull.py --blobs jornada720
@@ -293,11 +299,95 @@ a change to `cerf.json` does not cause a new upload of a ROM archive.
 
 ---
 
+## Firmware and software (optional)
+
+Make one folder for each item in `data/software/`. Put the files into it and
+write a `software.json`:
+
+```
+data/
+└── software/
+    ├── ati_rage_xl_bios/
+    │   ├── software.json      # required
+    │   └── ati_rage_xl.vbi
+    └── ati_rage_xl_drivers/
+        ├── software.json
+        └── ati_rage_xl_drivers.iso
+```
+
+The folder name is the ID of the item. CERF also uses it as the name of the
+folder in `software/` of the CERF installation.
+
+The build packs all files and subfolders of the folder. It leaves out
+`software.json`, names that start with a dot, `Thumbs.db` and `desktop.ini`.
+
+```json
+{
+  "name": "ATI Rage XL video BIOS 4.333",
+  "description": "A fact that the name and the hardware do not say.",
+  "notes": ["One line for each thing that a person must know."],
+  "source": {
+    "name": "Example Drivers Archive",
+    "website": "https://example.com",
+    "is_community_member": false
+  },
+  "files": [
+    { "file": "ati_rage_xl.vbi", "input": "video_bios", "part_ids": ["ati_rage_xl"] }
+  ]
+}
+```
+
+| Key | Required | Meaning |
+|---|---|---|
+| `name` | yes | The name that a person sees. |
+| `description`, `notes` | no | Text below the name. Leave it out when the name and the hardware say everything. |
+| `source` | no | Where the files come from. With `"is_community_member": true`, the text is "Contributed by". The keys are the same as in `meta.source` of `cerf.json`. |
+| `files` | no | The files that CERF offers in the properties of a device. |
+
+### Files that CERF offers by itself
+
+Each entry of `files` names one file, the input of a device that takes it, and
+the hardware that it is for. CERF then shows the file as a button below that
+input. Without `files`, the item is only on the download page.
+
+| Key | Meaning |
+|---|---|
+| `file` | The path of the file in the folder. |
+| `input` | The ID of the input: `x86_bios` for the BIOS of a PC mainboard, `video_bios` for the BIOS of a graphics card, `image` for a disc or a disk in a drive. |
+| `part_ids` | The IDs of parts, for example `ati_rage_xl`. |
+| `board_ids`, `board_family_ids` | The IDs of boards or board families, for example `asus_p5a_rev_1_03`. |
+
+- **A mainboard BIOS** needs `board_ids` or `board_family_ids`.
+- **The BIOS of a card** needs `part_ids`. CERF offers it only for the slot that
+  holds that card.
+- **A disc or a disk** can have all three. CERF offers it in each drive that
+  reads its format, when the device has one of the named parts or is one of the
+  named boards.
+
+The IDs are the file names in
+[`libCerfCore/db`](https://github.com/gweslab/libCerfCore/tree/main/db):
+`parts/`, `boards/` and `board_families/`. `make_index.py` prints a warning for an
+ID that is not in the database.
+
+> **CAUTION:** Keep the folder name and the file names when you publish a new
+> version of a file. A device stores the path of the file. After an update, a
+> device continues to use the old file when the new version has another name.
+
+An update of an item works like an update of a ROM bundle. It replaces every file
+that the new version has, also a BIOS image that a guest wrote into.
+
+---
+
 ## Step 4 — Build
 
 ```sh
 python make_bundles.py
+python make_software.py
 ```
+
+`make_software.py` writes one archive `data/software/<item>.zip` for each software
+item and adds the items to `data/manifest.json`. With `--force`, it makes all
+archives again. The rest of this section is about `make_bundles.py`.
 
 For each bundle, the build writes these archives into the bundle folder:
 
@@ -324,7 +414,8 @@ that package.
 
 ### The web page (optional)
 
-The web page lists the ROMs of the manifest.
+The web page lists the ROMs and the software items of the manifest. The software
+items have a tab of their own.
 
 ```sh
 python gen_db.py
@@ -337,7 +428,8 @@ template, copy `index-example.html` to `index.html` and change the copy. Git
 ignores `index.html`.
 
 `index-example.html` uses all placeholders that the script replaces. A template
-must contain `%ROM_CARDS%`.
+must contain `%ROM_CARDS%`. It shows the software items only when it also contains
+`%SOFTWARE_CARDS%`.
 
 `gen_db.py` takes the board database from the published `libCerfCore` on
 GitHub, not from a local checkout.
@@ -359,19 +451,20 @@ is not in the bucket.
 The upload is incremental. `push.py` reads the published `manifest.json`. It
 skips each archive that has the same hash in both manifests and is still in
 the bucket. It always uploads `manifest.json`, because the manifest contains
-each `cerf.json`.
+each `cerf.json` and each `software.json`.
 
-Then `push.py` deletes each object under `roms/` that the manifest does not
-list. For example, if you delete a bundle folder and run `push.py`, the bundle
-disappears from R2. If `data/index.html` is not present, `push.py` also deletes
-the published `index.html`. `push.py` does not change objects outside `roms/`,
-`manifest.json`, and `index.html`, for example `analytics.json`.
+Then `push.py` deletes each object under `roms/` and `software/` that the manifest
+does not list. For example, if you delete a bundle folder, build again and run
+`push.py`, the bundle disappears from R2. If `data/index.html` is not present,
+`push.py` also deletes the published `index.html`. `push.py` does not change
+objects outside `roms/`, `software/`, `manifest.json`, and `index.html`, for
+example `analytics.json`.
 
 | Flag | Result |
 |---|---|
 | `--dry-run` | Show the number of uploads and deletions. Change nothing. |
 | `--force` | Upload all archives again and ignore the hashes. All archives must be local. |
-| `--strip` | After the publish, delete the local ROM files and archives of each bundle that did not change after its build. `cerf.json` stays. |
+| `--strip` | After the publish, delete the local files and archives of each bundle and each software item that did not change after its build. `cerf.json` and `software.json` stay. |
 | `--check` | Test the configuration and the public read access. Refer to step 1.4. |
 
 > **CAUTION:** Keep each archive smaller than 5 GiB. `push.py` uploads each
@@ -385,9 +478,9 @@ the published `index.html`. `push.py` does not change objects outside `roms/`,
 python orchestrate.py
 ```
 
-This command builds the bundles and the web page, and then publishes them. It
-stops at the first failure. With `--strip`, it also deletes the local ROM files
-after the publish.
+This command builds the bundles, the software items and the web page, and then
+publishes them. It stops at the first failure. With `--strip`, it also deletes the
+local files after the publish.
 
 ---
 
@@ -400,6 +493,7 @@ The public URLs are relative to `R2_PUBLIC_BASE_URL`:
 /index.html                      (optional, refer to "The web page")
 /roms/<bundle>/rom.zip
 /roms/<bundle>/<source>.zip
+/software/<item>.zip
 /analytics.json                  (optional, refer to "Download analytics")
 ```
 
@@ -447,6 +541,11 @@ The fields of each bundle:
   packages.
 - `updated_at` changes only when an archive, a package, or `cerf.json` changes.
 - `cerf_json` is the full `cerf.json` of the bundle.
+
+When the repository has software items, the manifest also has a `software` list.
+Its entries have `name`, `updated_at` and the archive fields of a bundle.
+`contents` lists the files in the archive, and `software_json` is the full
+`software.json`. CERF versions that do not know this list ignore it.
 
 ---
 

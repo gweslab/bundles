@@ -16,6 +16,7 @@ import zipfile
 from pathlib import Path
 
 from make_bundles import MANIFEST_VERSION
+from make_software import SOFTWARE_DIR, SOFTWARE_JSON_NAME
 
 
 ROOT = Path(__file__).resolve().parent
@@ -154,11 +155,15 @@ def safe_extract_zip(zip_path: Path, destination: Path, *, clean: bool, keep_exi
         return extracted, kept
 
 
-def bundle_dir_of(bundle: dict) -> Path:
-    name = bundle.get("name")
+def entry_dir(root: Path, entry: dict) -> Path:
+    name = entry.get("name")
     if not isinstance(name, str) or not name or Path(name).name != name:
         raise PullError(f"manifest entry has an unsafe or missing name {name!r}")
-    return ROMS_DIR / name
+    return root / name
+
+
+def bundle_dir_of(bundle: dict) -> Path:
+    return entry_dir(ROMS_DIR, bundle)
 
 
 def archives_of(bundle: dict) -> list[tuple[str, dict, Path, bool]]:
@@ -187,28 +192,46 @@ def archives_of(bundle: dict) -> list[tuple[str, dict, Path, bool]]:
     return items
 
 
+def write_info(folder: Path, file_name: str, info: object, *, overwrite: bool) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / file_name
+    if info is not None and (overwrite or not path.exists()):
+        path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+
+
 def write_cerf_json(bundle: dict, *, overwrite: bool) -> None:
-    bundle_dir = bundle_dir_of(bundle)
-    bundle_dir.mkdir(parents=True, exist_ok=True)
-    path = bundle_dir / "cerf.json"
-    cerf_json = bundle.get("cerf_json")
-    if cerf_json is not None and (overwrite or not path.exists()):
-        path.write_text(json.dumps(cerf_json, indent=2) + "\n", encoding="utf-8")
+    write_info(bundle_dir_of(bundle), "cerf.json", bundle.get("cerf_json"), overwrite=overwrite)
 
 
-def apply_bundle(bundle: dict, base_url: str) -> None:
-    for key, meta, destination, clean in archives_of(bundle):
+def software_list(manifest: dict) -> list[dict]:
+    return [entry for entry in manifest.get("software") or [] if isinstance(entry, dict)]
+
+
+def write_software_json(software: dict, *, overwrite: bool) -> None:
+    write_info(entry_dir(SOFTWARE_DIR, software), SOFTWARE_JSON_NAME, software.get("software_json"),
+               overwrite=overwrite)
+
+
+def software_archives(software: dict) -> list[tuple[str, dict, Path, bool]]:
+    folder = entry_dir(SOFTWARE_DIR, software)
+    key = software.get("archive_path")
+    if not isinstance(key, str) or not key:
+        raise PullError(f"software {folder.name} has no archive_path")
+    return [(key, software, folder, True)]
+
+
+def apply_archives(archives: list[tuple[str, dict, Path, bool]], base_url: str) -> None:
+    for key, meta, destination, clean in archives:
         local = DATA_DIR / key
         print(f"pull {key}", flush=True)
         download_object(base_url, key, local)
         verify(local, meta.get("archive_size"), meta.get("archive_sha256"), key)
         safe_extract_zip(local, destination, clean=clean)
-    write_cerf_json(bundle, overwrite=True)
 
 
-def hydrate_bundle(bundle: dict, base_url: str, scratch: Path) -> None:
+def hydrate_archives(name: str, archives: list[tuple[str, dict, Path, bool]], base_url: str, scratch: Path) -> None:
     extracted = kept = 0
-    for key, meta, destination, _clean in archives_of(bundle):
+    for key, meta, destination, _clean in archives:
         local = scratch / Path(key).name
         print(f"pull {key}", flush=True)
         download_object(base_url, key, local)
@@ -219,14 +242,13 @@ def hydrate_bundle(bundle: dict, base_url: str, scratch: Path) -> None:
             local.unlink(missing_ok=True)
         extracted += added
         kept += existing
-    write_cerf_json(bundle, overwrite=False)
-    print(f"    {bundle_dir_of(bundle).name}: {extracted} file(s) extracted, {kept} existing file(s) kept",
-          flush=True)
+    print(f"    {name}: {extracted} file(s) extracted, {kept} existing file(s) kept", flush=True)
 
 
 def clean_input_tree() -> None:
-    if ROMS_DIR.exists():
-        shutil.rmtree(ROMS_DIR)
+    for folder in (ROMS_DIR, SOFTWARE_DIR):
+        if folder.exists():
+            shutil.rmtree(folder)
     if MANIFEST_PATH.exists():
         MANIFEST_PATH.unlink()
 
@@ -235,10 +257,10 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Pull CERF ROM source data from R2")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--lite", action="store_true",
-                      help="Replace data/ with the manifest and every cerf.json, without ROM files.")
-    mode.add_argument("--blobs", nargs="*", metavar="BUNDLE",
-                      help="Download and extract the ROM files of these bundles (all when none are named). "
-                           "Keeps existing files and cerf.json.")
+                      help="Replace data/ with the manifest and every cerf.json and software.json, without other files.")
+    mode.add_argument("--blobs", nargs="*", metavar="NAME",
+                      help="Download and extract the files of these ROM bundles and software items (all when none are "
+                           "named). Keeps existing files, cerf.json and software.json.")
     return parser.parse_args()
 
 
@@ -246,14 +268,21 @@ def hydrate(base_url: str, names: list[str]) -> None:
     with tempfile.TemporaryDirectory(dir=DATA_DIR, prefix=".pull-") as scratch_name:
         scratch = Path(scratch_name)
         download_object(base_url, "manifest.json", scratch / "manifest.json")
-        by_name = {b.get("name"): b for b in read_manifest(scratch / "manifest.json")["bundles"]}
-        selected = names or sorted(n for n in by_name if isinstance(n, str))
-        unknown = sorted(n for n in selected if n not in by_name)
+        manifest = read_manifest(scratch / "manifest.json")
+        bundles = {b["name"]: b for b in manifest["bundles"] if isinstance(b.get("name"), str)}
+        software = {s["name"]: s for s in software_list(manifest) if isinstance(s.get("name"), str)}
+        selected = names or sorted({*bundles, *software})
+        unknown = sorted(n for n in selected if n not in bundles and n not in software)
         if unknown:
             raise PullError(f"Not in the published manifest: {', '.join(unknown)}")
         for name in selected:
-            hydrate_bundle(by_name[name], base_url, scratch)
-    print(f"Fetched the ROM files of {len(selected)} bundle(s).", flush=True)
+            if name in bundles:
+                hydrate_archives(name, archives_of(bundles[name]), base_url, scratch)
+                write_cerf_json(bundles[name], overwrite=False)
+            if name in software:
+                hydrate_archives(name, software_archives(software[name]), base_url, scratch)
+                write_software_json(software[name], overwrite=False)
+    print(f"Fetched the files of {len(selected)} item(s).", flush=True)
 
 
 def main() -> int:
@@ -266,12 +295,17 @@ def main() -> int:
     clean_input_tree()
     manifest = load_manifest(base_url)
     for bundle in sorted(manifest["bundles"], key=lambda b: b.get("name", "")):
-        if args.lite:
-            write_cerf_json(bundle, overwrite=True)
-        else:
-            apply_bundle(bundle, base_url)
-    kind = "cerf.json files" if args.lite else "bundle(s)"
-    print(f"Pulled {len(manifest['bundles'])} {kind} into data/.", flush=True)
+        if not args.lite:
+            apply_archives(archives_of(bundle), base_url)
+        write_cerf_json(bundle, overwrite=True)
+    software = software_list(manifest)
+    for item in software:
+        if not args.lite:
+            apply_archives(software_archives(item), base_url)
+        write_software_json(item, overwrite=True)
+    kind = "the information of " if args.lite else ""
+    print(f"Pulled {kind}{len(manifest['bundles'])} bundle(s) and {len(software)} software item(s) into data/.",
+          flush=True)
     return 0
 
 

@@ -118,6 +118,23 @@
         font-size: 0.9rem;
         cursor: pointer;
       }
+      .tabs {
+        display: flex;
+        gap: 0.4rem;
+        margin-bottom: 1rem;
+        border-bottom: 1px solid var(--hairline);
+      }
+      .tabs button {
+        border: 0;
+        border-bottom: 2px solid transparent;
+        border-radius: 0;
+        background: transparent;
+        color: var(--text-muted);
+      }
+      .tabs button[aria-selected="true"] {
+        border-bottom-color: var(--primary);
+        color: var(--text);
+      }
       .filters {
         display: flex;
         flex-wrap: wrap;
@@ -310,6 +327,14 @@
         <input id="repo-url" type="text" value="%REPOSITORY_URL%" readonly />
         <button type="button" class="copy" hidden>Copy</button>
       </div>
+      <div class="tabs" role="tablist" hidden>
+        <button type="button" role="tab" data-kind="rom">
+          ROMs (%ROM_COUNT%)
+        </button>
+        <button type="button" role="tab" data-kind="software">
+          Firmware / Software (%SOFTWARE_COUNT%)
+        </button>
+      </div>
       <div class="filters" hidden>
         <input type="search" placeholder="Search" aria-label="Search" />
         <label class="toggle"
@@ -328,10 +353,13 @@
         >
         <span class="count">%ROM_COUNT% ROMs</span>
       </div>
-      <div class="grid">%ROM_CARDS%</div>
-      <p class="empty" hidden>No ROMs match.</p>
+      <div class="grid">%ROM_CARDS%%SOFTWARE_CARDS%</div>
+      <p class="empty" hidden>Nothing matches.</p>
       <footer>
-        <p>%ROM_COUNT% ROM bundles · updated %UPDATED%</p>
+        <p>
+          %ROM_COUNT% ROM bundles · %SOFTWARE_COUNT% firmware and software items
+          · updated %UPDATED%
+        </p>
         <p class="takedown">
           Copyright and takedown requests:
           <a href="mailto:%ABUSE_EMAIL%">%ABUSE_EMAIL%</a>
@@ -384,6 +412,21 @@
           document.querySelectorAll(".card"),
         );
         var pageUrl = location.href.split(/[?#]/)[0];
+        var tabs = document.querySelector(".tabs");
+        var tabButtons = tabs.querySelectorAll("button");
+        var nouns = { rom: "ROMs", software: "items" };
+        var kind = "rom";
+
+        function ofKind(wanted) {
+          return cards.filter(function (item) {
+            return item.dataset.kind === wanted;
+          });
+        }
+
+        function linkTo(item) {
+          var tab = item.dataset.kind === "software" ? "tab=software&" : "";
+          return pageUrl + "?" + tab + "s=" + encodeURIComponent(item.dataset.bundle);
+        }
 
         cards.forEach(function (item) {
           var button = document.createElement("button");
@@ -391,10 +434,7 @@
           button.className = "copy-link";
           button.textContent = "Share";
           button.addEventListener("click", function () {
-            copyText(
-              pageUrl + "?s=" + encodeURIComponent(item.dataset.bundle),
-              button,
-            );
+            copyText(linkTo(item), button);
           });
           (item.querySelector(".downloads") || item).appendChild(button);
         });
@@ -407,6 +447,11 @@
             } else {
               url.searchParams.delete("s");
             }
+            if (kind === "software") {
+              url.searchParams.set("tab", kind);
+            } else {
+              url.searchParams.delete("tab");
+            }
             history.replaceState(null, "", url);
           } catch (error) {}
         }
@@ -418,7 +463,8 @@
           });
           var needle = search.value.trim().toLowerCase();
           var words = needle.split(/\s+/).filter(Boolean);
-          var exact = cards.some(function (item) {
+          var listed = ofKind(kind);
+          var exact = listed.some(function (item) {
             return item.dataset.bundle.toLowerCase() === needle;
           });
           var visible = 0;
@@ -429,18 +475,43 @@
               : words.every(function (word) {
                   return haystack.indexOf(word) !== -1;
                 });
-            var match = shown[item.dataset.support] && found;
+            var supported =
+              kind === "software" || shown[item.dataset.support];
+            var match = item.dataset.kind === kind && supported && found;
             item.hidden = !match;
             if (match) visible++;
           });
           count.textContent =
-            visible === cards.length
-              ? cards.length + " ROMs"
-              : visible + " of " + cards.length + " ROMs";
+            (visible === listed.length
+              ? listed.length
+              : visible + " of " + listed.length) +
+            " " +
+            nouns[kind];
           empty.hidden = visible !== 0;
+          filters.querySelectorAll(".toggle").forEach(function (toggle) {
+            toggle.hidden = kind === "software";
+          });
+          tabButtons.forEach(function (button) {
+            button.setAttribute(
+              "aria-selected",
+              String(button.dataset.kind === kind),
+            );
+          });
         }
 
-        search.value = new URLSearchParams(location.search).get("s") || "";
+        var query = new URLSearchParams(location.search);
+        if (query.get("tab") === "software" && ofKind("software").length) {
+          kind = "software";
+        }
+        tabButtons.forEach(function (button) {
+          button.addEventListener("click", function () {
+            kind = button.dataset.kind;
+            apply();
+            syncUrl();
+          });
+        });
+        tabs.hidden = ofKind("software").length === 0;
+        search.value = query.get("s") || "";
         search.addEventListener("input", function () {
           apply();
           syncUrl();

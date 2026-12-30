@@ -313,9 +313,10 @@
   </head>
   <body>
     <main>
-      <h1>Windows CE ROM images</h1>
+      <h1>Windows CE and PC ROM images</h1>
       <p class="intro">
-        A preservation archive of Windows CE ROM images. Compatible with
+        Preservation archive of Windows CE ROM images and firmware compatible
+        with
         <a href="https://cerf.cx" rel="noopener">CERF</a>
         emulator.
       </p>
@@ -425,7 +426,9 @@
 
         function linkTo(item) {
           var tab = item.dataset.kind === "software" ? "tab=software&" : "";
-          return pageUrl + "?" + tab + "s=" + encodeURIComponent(item.dataset.bundle);
+          return (
+            pageUrl + "?" + tab + "s=" + encodeURIComponent(item.dataset.bundle)
+          );
         }
 
         cards.forEach(function (item) {
@@ -475,8 +478,7 @@
               : words.every(function (word) {
                   return haystack.indexOf(word) !== -1;
                 });
-            var supported =
-              kind === "software" || shown[item.dataset.support];
+            var supported = kind === "software" || shown[item.dataset.support];
             var match = item.dataset.kind === kind && supported && found;
             item.hidden = !match;
             if (match) visible++;
